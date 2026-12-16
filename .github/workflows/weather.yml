@@ -32,6 +32,7 @@ jobs:
           with Image.open('kindle_yvr_weather.png') as im:
               assert im.size == (1072,1448) and im.mode == 'L'
               assert int(datetime.datetime.fromisoformat(im.info['AnalysisUTC']).timestamp()) == int(epoch)
+              assert im.info['ObservationUTC'] == im.info['AnalysisUTC']
               im.verify()
           PY
       - name: Publish only changed images

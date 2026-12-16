@@ -9,10 +9,12 @@ I built this to see the pressure systems and fronts approaching Vancouver alongs
 ## What the display shows
 
 - A regional crop of the Northern Hemisphere surface analysis, with an approximate YVR marker.
-- Temperature, dew point, relative humidity, temperature–dew point spread, station pressure, three-hour pressure change, wind and weather.
-- Daily high and low temperatures, total precipitation and maximum gust.
+- Temperature, dew point, relative humidity, temperature–dew point spread, wind, visibility, sky conditions and pressure at the chart time.
+- Three-hour changes in temperature, relative humidity (percentage points), wind speed and pressure. Missing comparison data appears as two dashes.
 
-The chart shows **mean sea level pressure**. The sidebar shows **station pressure**. The chart and station reports have separate timestamps because archived observations can lag behind the analysis. The renderer uses a fixed UTC−7 offset for the Vancouver chart time. The current layout labels that line “PST”.
+The renderer converts the YVR observation time to UTC and requires an exact match with the chart. If the airport report is missing, the workflow leaves the published files untouched and retries on its next run. The Vancouver display uses the configured UTC−7 offset and the custom label “PST”.
+
+For pressure, the renderer prefers the CYVR METAR sea-level pressure at the chart time and exactly three hours earlier. If either report is missing, it uses ECCC pressure for both readings, rounded to whole hPa. It never mixes sources for a pressure change.
 
 ## Publish with GitHub Actions
 
@@ -58,7 +60,7 @@ Both output files are saved beside `weather.py`. The script runs once and exits.
 ## Data sources
 
 - [ECCC surface analysis charts](https://weather.gc.ca/analysis/index_e.html)
-- [ECCC hourly observations](https://climate.weather.gc.ca/climate_data/hourly_data_e.html?climate_id=1108395&timeframe=1)
-- [ECCC daily observations](https://climate.weather.gc.ca/climate_data/daily_data_e.html?climate_id=1108395&timeframe=2)
+- [ECCC Vancouver International Airport past 24 hours](https://weather.gc.ca/past_conditions/index_e.html?station=yvr)
+- [NOAA Aviation Weather Center METAR API](https://aviationweather.gov/data/api/) for CYVR
 
-Station **VANCOUVER INTL** · Climate ID **1108395**. This independent project crops and annotates the original chart for a personal e‑ink display.
+This independent project crops and annotates the original chart for a personal e-ink display. The data feeds are rolling windows. The workflow checks that the PNG's AnalysisUTC and ObservationUTC fields agree before publication.

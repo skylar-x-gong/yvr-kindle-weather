@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import json
 import os
 import re
 from pathlib import Path
@@ -10,17 +11,17 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from PIL.PngImagePlugin import PngInfo
 from urllib.request import urlopen, Request
-from urllib.parse import urljoin, urlencode
+from urllib.parse import urljoin
 from lxml import html
 from PIL import Image, ImageDraw, ImageFont, ImageEnhance
 
 INDEX = 'https://weather.gc.ca/analysis/index_e.html'
-CLIMATE = 'https://climate.weather.gc.ca/climate_data/'
+PAST = 'https://weather.gc.ca/past_conditions/index_e.html?station=yvr'
+METAR = 'https://aviationweather.gov/api/data/metar?ids=CYVR&format=json&hours=36'
 # Fixed UTC-7 offset with the requested display label.
 PT = timezone(timedelta(hours=-7), "PST")
 DAYS = ("MON/LUN", "TUE/MAR", "WED/MER", "THU/JEU", "FRI/VEN", "SAT/SAM", "SUN/DIM")
 CYCLES = ('00','06','12','18')
-CLIMATE_ID = "1108395"
 OUTPUT_DIR = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd()
 OUTPUT = OUTPUT_DIR / "kindle_yvr_weather.png"
 WIDTH, HEIGHT, SIDEBAR = 1448, 1072, 352
@@ -179,89 +180,95 @@ def latest_chart():
     return stamp.astimezone(PT), crop_map(image)
 
 
-def number(s):
-    match = re.match(r'^(-?\d+(?:\.\d+)?)',s)
-    return float(match[1]) if match else None
-
-
-def records(raw, hourly):
-    doc = html.fromstring(raw.decode('utf-8'))
-    if not doc.xpath('//*[@aria-labelledby="climateid" and normalize-space(.)=$id]',id=CLIMATE_ID):
-        raise ValueError('Unexpected climate station ID.')
-    prefix = 'Hourly Data Report for ' if hourly else 'Daily Data Report for '
-    table, = doc.xpath('//table[caption[starts-with(normalize-space(.),$p)]]',p=prefix)
-    title = clean(table.find('caption'))[len(prefix):]
-    # Parse English month names independently of the system locale.
-    month = 'January February March April May June July August September October November December'.split().index(title.split()[0])+1
-    base = datetime(int(title.split()[-1]),month,int(title.split()[1].strip(',')) if hourly else 1,tzinfo=PT)
-    rows = table.xpath('.//tr')
-    names = [clean(c).replace(' ','') for c in rows[0].xpath('./th|./td')]
-    keys = (['TIMELST','Temp','DewPoint','RelHum','WindDir','WindSpd','StnPress','Weather']
-            if hourly else ['DAY','MaxTemp','MinTemp','TotalPrecip','SpdofMaxGust'])
-    cols = [next(i for i,n in enumerate(names) if n.startswith(k)) for k in keys]
-    values = {}
-    for row in rows[1:]:
-        cells = row.xpath('./th|./td')
-        if len(cells) <= max(cols):
+def eccc_reports(raw):
+    """Read metric columns and retain the calendar date for every hourly row."""
+    doc = html.fromstring(raw.decode("utf-8"))
+    if not any("Vancouver" in clean(h) and "Airport" in clean(h) for h in doc.xpath("//h1")):
+        raise ValueError("Unexpected airport on the YVR observations page.")
+    table, = doc.xpath('//table[.//th[@id="header1"]]')
+    heading = clean(table.xpath('.//th[@id="header1"]')[0])
+    zone = next((tz for key, tz in [
+        ("PCT", PT), ("PDT", PT), ("PST", timezone(timedelta(hours=-8))),
+        ("UTC", timezone.utc)] if key in heading), None)
+    if zone is None:
+        raise ValueError(f"Unrecognized time zone: {heading}")
+    months = "January February March April May June July August September October November December".split()
+    day = None
+    reports = {}
+    for row in table.xpath(".//tr"):
+        label = row.xpath('./th[contains(@class,"table-date")]')
+        if label:
+            d, month, year = clean(label[0]).split()
+            day = datetime(int(year), months.index(month)+1, int(d), tzinfo=zone)
             continue
-        key,*v = [clean(cells[i]) for i in cols]
-        if hourly:
-            if not re.fullmatch(r'\d{2}:00',key):
-                continue
-            t = base.replace(hour=int(key[:2]))
-            if number(v[0]) is None:
-                continue
-            values[t] = [number(x) for x in v[:-1]]+[v[-1] if not v[-1].startswith('Legend') else '']
-        elif re.fullmatch(r'\d{1,2}',key) and any(number(x) is not None for x in v[:3]):
-            values[base.replace(day=int(key))] = v
-    return values
+        cells = {c.get("headers"):clean(c) for c in row.xpath("./td[@headers]")
+                 if "imperialData" not in c.get("class","")}
+        hm = cells.get("header1","")
+        if day is None or not re.fullmatch(r"\d\d:00", hm):
+            continue
+        t = day.replace(hour=int(hm[:2])).astimezone(timezone.utc)
+        def num(key):
+            found = re.findall(r"[-+]?\d+(?:\.\d+)?",cells.get(key,"").replace("−","-"))
+            return float(found[-1]) if found else None
+        wind = cells.get("header4m","")
+        speed = re.search(r"\d+",wind)
+        reports[t] = dict(temp=num("header3m"), dew=num("header8"), rh=num("header7"),
+                          pressure=num("header9m"), visibility=num("header10"),
+                          sky=cells.get("header2") or "--", wind=wind or "--",
+                          speed=float(speed[0]) if speed else (0 if wind.lower()=="calm" else None))
+    return reports
 
 
-def climate(kind, day):
-    query = urlencode(dict(climate_id=CLIMATE_ID,Year=day.year,Month=day.month,Day=day.day,time='LST'))
-    return records(get(CLIMATE+kind+'_data_e.html?'+query),kind=='hourly')
+def metar_pressures(raw):
+    """Use only reported sea-level pressure, never the altimeter setting."""
+    result = {}
+    for item in sorted(json.loads(raw), key=lambda x:x.get("receiptTime") or ""):
+        if item.get("icaoId") != "CYVR" or item.get("metarType") != "METAR":
+            continue
+        slp = item.get("slp")
+        if isinstance(slp,(int,float)) and 850 < slp < 1100:
+            result[datetime.fromtimestamp(item["obsTime"],timezone.utc)] = slp
+    return result
 
 
-def weather():
-    now = datetime.now(PT)
-    obs = {}
-    for offset in range(4):
-        obs.update(climate('hourly',now-timedelta(days=offset)))
-        obs = {k:v for k,v in obs.items() if k<=now}
-        if obs and (max(obs).hour>=3 or max(obs)-timedelta(hours=3) in obs):
-            break
-    if not obs:
-        raise ValueError('No hourly readings available in the last four days.')
-    t = max(obs)
-    temp,dew,rh,direction,speed,pressure,sky = obs[t]
-    prev = obs.get(t-timedelta(hours=3),[None]*6)[5]
-    # YVR local reports already use UTC-7. Keep their published timestamps.
-    days = climate('daily',t)
-    if not any(k<=t for k in days):
-        days.update(climate('daily',t.replace(day=1)-timedelta(days=1)))
-    d = max((k for k in days if k<=t),default=None)
-    high,low,total,gust = days.get(d,['']*4)
-    wind = '--'
-    if speed == 0:
-        wind = 'Calm'
-    elif speed is not None:
-        compass = 'N NNE NE ENE E ESE SE SSE S SSW SW WSW W WNW NW NNW'.split()
-        point = compass[int(direction*10/22.5+.5)%16] if direction else '--'
-        wind = f'{point}  {speed:g} km/h'
-    def fmt(x, spec='.1f'):
-        return format(x,spec) if x is not None else '--'
+def weather(stamp):
+    t = stamp.astimezone(timezone.utc)
+    before = t - timedelta(hours=3)
+    reports = eccc_reports(get(PAST))
+    if t not in reports or reports[t]["temp"] is None:
+        raise RuntimeError(f"No matching YVR observation for {t.isoformat()}. Keep the previous display.")
+    obs, old = reports[t], reports.get(before,{})
+    print(f"Matched YVR observation: {t.isoformat()} {obs}")
+    try:
+        slp = metar_pressures(get(METAR))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as err:
+        print(f"METAR unavailable, using ECCC pressure: {err}")
+        slp = {}
+    if t in slp and before in slp:
+        pressure = ("SEA LEVEL PRESSURE", f"{slp[t]:.1f} hPa")
+        trend = f"{slp[t]-slp[before]:+.1f} hPa"
+    else:
+        p, q = obs["pressure"], old.get("pressure")
+        pressure = ("PRESSURE", f"{10*p:.0f} hPa" if p is not None else "--")
+        trend = f"{(p-q)*10:+.0f} hPa" if None not in (p,q) else "--"
+    def change(key, fmt, unit):
+        a,b = obs[key],old.get(key)
+        return format(a-b,fmt)+unit if None not in (a,b) else "--"
+    temp, dew, rh, vis = (obs[k] for k in ("temp","dew","rh","visibility"))
+    spread = f"{temp-dew:.1f}°C" if dew is not None else "--"
+    wind = re.sub(r"\s+gusts?\s+", " G", obs["wind"], flags=re.I)
+    if re.search(r"\d",wind):
+        wind += " km/h"
     return [
-        ('HOURLY OBS',t.strftime('%b %d %H:%M %Z')),
-        ('TEMP',fmt(temp)+'°C'),
-        ('DEW POINT',fmt(dew)+'°C'),
-        ('RH  /  T − Td',fmt(rh,'g')+'%   /   '+fmt(temp-dew if dew is not None else None)+'°C'),
-        ('STATION PRESSURE',fmt(pressure*10 if pressure is not None else None)+' hPa'),
-        ('3h change',fmt((pressure-prev)*10 if pressure is not None and prev is not None else None,'+.1f')+' hPa'),
-        ('WIND',wind), ('WEATHER',sky or '--'),
-        ('DAILY OBS',d.strftime('%b %d, %Y') if d else '--'),
-        ('High / Low',fmt(number(high))+'° / '+fmt(number(low))+'°'),
-        ('Precip','Trace' if 'LegendT' in total or total=='T' else fmt(number(total))+' mm'),
-        ('Max gust',fmt(number(gust),'g')+' km/h')]
+        ("OBS", t.strftime("%d %b %H:%MZ")),
+        ("TEMP", f"{temp:.1f}°C"),
+        ("DEW POINT", f"{dew:g}°C" if dew is not None else "--"),
+        ("RH  /  T − Td", (f"{rh:g}%" if rh is not None else "--") + "   /   " + spread),
+        pressure, ("3h change", trend), ("WIND", wind), ("WEATHER", obs["sky"]),
+        ("VISIBILITY", f"{vis:g} km" if vis is not None else "--"),
+        ("3h temp", change("temp","+.1f","°C")),
+        ("3h RH", change("rh","+.0f"," pp")),
+        ("3h wind", change("speed","+.0f"," km/h"))]
 
 
 def chart_label(stamp):
@@ -310,11 +317,12 @@ def main():
     previous = None
     if OUTPUT.exists():
         with Image.open(OUTPUT) as prior:
-            previous = prior.info.get("AnalysisUTC")
+            previous = prior.info.get("ObservationUTC")
     if previous != utc.isoformat():
-        image = render(tile, stamp, weather())
+        image = render(tile, stamp, weather(stamp))
         metadata = PngInfo()
         metadata.add_text("AnalysisUTC", utc.isoformat())
+        metadata.add_text("ObservationUTC", utc.isoformat())
         temporary = OUTPUT.with_suffix(".tmp")
         image.save(temporary, format="PNG", pnginfo=metadata)
         temporary.replace(OUTPUT)
