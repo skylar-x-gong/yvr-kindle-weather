@@ -1,8 +1,15 @@
 name: YVR weather
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['weather.py', '.github/workflows/weather.yml']
   schedule:
-    - cron: '23 * * * *'
+    # UTC. Check every 10 minutes near the usual publication window.
+    - cron: '43,53 2,8,14,20 * * *'
+    - cron: '3,13,23,33,43,53 3,9,15,21 * * *'
+    # Keep looking for late or missed releases.
+    - cron: '13,43 0,1,4,5,6,7,10,11,12,13,16,17,18,19,22,23 * * *'
 permissions:
   contents: write
 concurrency:
@@ -16,11 +23,29 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: main
+      - name: Check whether a new analysis is due
+        id: gate
+        run: |
+          now=$(date -u +%s)
+          # Keep checking the previous cycle until the next release window.
+          target=$(( (now - 9600) / 21600 * 21600 ))
+          run=yes
+          if [[ "$GITHUB_EVENT_NAME" == schedule && -s version.txt && -s kindle_yvr_weather.png ]]; then
+            read -r epoch digest < version.txt || true
+            if [[ "$epoch" =~ ^[0-9]{10}$ && "$epoch" -ge "$target" && "$epoch" -le "$now" ]] &&
+               [[ "$(sha256sum kindle_yvr_weather.png | cut -d' ' -f1)" == "$digest" ]]; then
+              run=no
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v5
+        if: steps.gate.outputs.run == 'yes'
         with:
           python-version: '3.12'
-      - run: python -m pip install "Pillow>=11,<13" "lxml>=5,<7"
+      - if: steps.gate.outputs.run == 'yes'
+        run: python -m pip install "Pillow>=11,<13" "lxml>=5,<7"
       - name: Generate and check image
+        if: steps.gate.outputs.run == 'yes'
         run: |
           test -f /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf || sudo apt-get install -y fonts-dejavu-core
           python weather.py
@@ -36,12 +61,31 @@ jobs:
               im.verify()
           PY
       - name: Publish only changed images
+        if: steps.gate.outputs.run == 'yes'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -- kindle_yvr_weather.png version.txt
           if ! git diff --cached --quiet; then
-            git commit -m "Update YVR analysis"
+            read -r epoch digest < version.txt
+            git commit -m "Update YVR analysis $(date -u -d "@$epoch" '+%Y-%m-%d %HZ')"
             git push origin HEAD:main
           fi
-          echo "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/kindle_yvr_weather.png" >> "$GITHUB_STEP_SUMMARY"
+      - name: Show the resulting chart and times
+        run: |
+          read -r epoch digest < version.txt
+          sha=$(git rev-parse HEAD)
+          now=$(date +%s)
+          localtime() { date -u -d "@$(($1 - 25200))" '+%Y-%m-%d %H:%M:%S'; }
+          {
+            echo "### YVR • $(date -u -d "@$epoch" '+%Y-%m-%d %HZ')"
+            echo "Chart time in Vancouver (UTC−7) — $(localtime "$epoch")"
+            echo
+            echo "Checked in Vancouver (UTC−7) — $(localtime "$now")"
+            echo
+            echo "Chart age at check — $(( (now - epoch) / 60 )) minutes"
+            echo
+            echo "[View this run's resulting PNG](https://github.com/$GITHUB_REPOSITORY/blob/$sha/kindle_yvr_weather.png)"
+            echo
+            echo "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/kindle_yvr_weather.png"
+          } >> "$GITHUB_STEP_SUMMARY"

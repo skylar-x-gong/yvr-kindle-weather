@@ -21,6 +21,7 @@ METAR = 'https://aviationweather.gov/api/data/metar?ids=CYVR&format=json&hours=3
 # Fixed UTC-7 offset with the requested display label.
 PT = timezone(timedelta(hours=-7), "PST")
 DAYS = ("MON/LUN", "TUE/MAR", "WED/MER", "THU/JEU", "FRI/VEN", "SAT/SAM", "SUN/DIM")
+RENDER_VERSION = "1.4"
 CYCLES = ('00','06','12','18')
 OUTPUT_DIR = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd()
 OUTPUT = OUTPUT_DIR / "kindle_yvr_weather.png"
@@ -262,7 +263,7 @@ def weather(stamp):
     return [
         ("OBS", t.strftime("%d %b %H:%MZ")),
         ("TEMP", f"{temp:.1f}°C"),
-        ("DEW POINT", f"{dew:g}°C" if dew is not None else "--"),
+        ("DEW POINT", f"{dew:.1f}°C" if dew is not None else "--"),
         ("RH  /  T − Td", (f"{rh:g}%" if rh is not None else "--") + "   /   " + spread),
         pressure, ("3h change", trend), ("WIND", wind), ("WEATHER", obs["sky"]),
         ("VISIBILITY", f"{vis:g} km" if vis is not None else "--"),
@@ -314,13 +315,16 @@ def main():
     print("Checking all four UTC charts...", flush=True)
     stamp, tile = latest_chart()
     utc = stamp.astimezone(timezone.utc)
-    previous = None
+    current = False
     if OUTPUT.exists():
         with Image.open(OUTPUT) as prior:
-            previous = prior.info.get("ObservationUTC")
-    if previous != utc.isoformat():
+            current = (prior.info.get("AnalysisUTC") == utc.isoformat()
+                       and prior.info.get("ObservationUTC") == utc.isoformat()
+                       and prior.info.get("RenderVersion") == RENDER_VERSION)
+    if not current:
         image = render(tile, stamp, weather(stamp))
         metadata = PngInfo()
+        metadata.add_text("RenderVersion", RENDER_VERSION)
         metadata.add_text("AnalysisUTC", utc.isoformat())
         metadata.add_text("ObservationUTC", utc.isoformat())
         temporary = OUTPUT.with_suffix(".tmp")
@@ -332,7 +336,7 @@ def main():
     # Unix time and hash bind this UTC cycle to the matching PNG.
     manifest = f"{int(utc.timestamp())} {digest}\n"
     OUTPUT.with_name("version.txt").write_text(manifest, encoding="ascii")
-    print(f"Published pair ready: {utc:%Y-%m-%d %HZ}")
+    print(f"Published pair ready: {utc:%Y-%m-%d %HZ} / {stamp.astimezone(PT):%Y-%m-%d %H:%M %Z}")
 
 
 if __name__ == "__main__":

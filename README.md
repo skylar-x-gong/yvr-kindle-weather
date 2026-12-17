@@ -1,10 +1,10 @@
-# YVR Weather for Kindle
+# YVR Weather for Kindle v1.4
 
 A weather dashboard for a landscape Kindle Paperwhite 4. It pairs a surface analysis chart of the northeast Pacific and western Canada with observations from Vancouver International Airport (YVR).
 
 I built this to see the pressure systems and fronts approaching Vancouver alongside the conditions at the airport. The dashboard updates with each new analysis, so it can stay on an e‑ink screen for hours between refreshes.
 
-**Project status** — The Python renderer has been tested with Environment and Climate Change Canada (ECCC) data. This repository covers image generation and publishing. Offline display and scheduled wake-ups on the Kindle are still awaiting hardware tests.
+**Project status** — The Python renderer has been tested with Environment and Climate Change Canada (ECCC) data. This repository covers image generation and publishing. Offline display and a single scheduled wake-up have been confirmed on the Kindle. Repeated online updates still need a device test.
 
 ## What the display shows
 
@@ -25,7 +25,18 @@ Use a repository with `main` as its default branch. A public repository lets the
 3. Open **Actions → YVR weather → Run workflow**, select **main**, and start the first run.
 4. Open the successful run’s **Summary** for the direct PNG URL. Replace the final filename with `version.txt` to get the matching version URL.
 
-The workflow is scheduled for minute **23 of every hour**. Uploading the files alone does not trigger a run. GitHub Pages is optional and the workflow uses raw GitHub URLs directly.
+Pushing changes to `weather.py` or `.github/workflows/weather.yml` on main triggers a run. Generated images and manifests do not trigger another run. The summary links to the resulting image and shows its analysis time and the check time in Vancouver. The commit next to a run in the Actions list is its starting revision.
+
+The workflow requests runs every ten minutes from 2 h 43 min to 3 h 53 min after each analysis, then at minutes 13 and 43 in the remaining hours. After the expected analysis arrives, scheduled runs skip the downloads and rendering until the next window. Manual runs always check all four charts. GitHub can delay or drop scheduled jobs. These are target times, with no delivery guarantee.
+
+| Analysis UTC | Vancouver (UTC−7) | First scheduled check | First Kindle check |
+| --- | --- | --- | --- |
+| 00Z | 17:00 previous day | 19:43 | 20:07 |
+| 06Z | 23:00 previous day | 01:43 | 02:07 |
+| 12Z | 05:00 | 07:43 | 08:07 |
+| 18Z | 11:00 | 13:43 | 14:07 |
+
+Kindle times refer to v1.4 scheduled mode. While the chart is missing, it retries every ten minutes until four hours after analysis and every thirty minutes thereafter. It checks the manifest before downloading an image. If the device is already showing the same file, it skips the redraw.
 
 ## Generated files
 
@@ -42,7 +53,7 @@ ECCC publishes four analysis cycles each day, at 00Z, 06Z, 12Z and 18Z. Their pu
 
 The script downloads all four charts from the **Complete (Northern Hemispheric coverage)** column and reads the UTC date and hour printed in each chart’s lower-left corner. It compares the full timestamps across date boundaries. For example, 00Z on December 16 is six hours newer than 18Z on December 15.
 
-When the analysis time is unchanged, the script keeps the existing PNG, including its sidebar. When a newer analysis appears, it fetches the station reports and renders the image. The workflow checks the image dimensions, grayscale mode, timestamp and checksum before committing both files together.
+When the analysis time and render version are unchanged, the script keeps the existing PNG, including its sidebar. A new render version refreshes the layout once. Temperature and dew point use one decimal place, even when the source supplies a whole number. When a newer analysis appears, it fetches the station reports and renders the image. The workflow checks the image dimensions, grayscale mode, timestamp and checksum before committing both files together.
 
 If a chart cannot be verified or the newest available analysis is older than the published image, the run fails and the previous files remain available. The timestamp reader depends on the current ECCC chart layout and digit shapes. If updates stop, check the Actions log for a failed chart or a layout change.
 
